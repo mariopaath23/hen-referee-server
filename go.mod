@@ -1,4 +1,4 @@
-module github.com/mariopaath23/sabung-ayam-frontend/referee-service
+module github.com/mariopaath23/hen-referee-server
 
 go 1.27.2
 

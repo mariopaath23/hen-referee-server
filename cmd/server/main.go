@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mariopaath23/sabung-ayam-frontend/referee-service/internal/referee"
+	"github.com/mariopaath23/hen-referee-server/internal/referee"
 	"github.com/philippseith/signalr"
 )
 
