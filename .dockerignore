@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+!.env.example
+
+*.log
+hen-referee-server
+Dockerfile*
+compose*.yaml

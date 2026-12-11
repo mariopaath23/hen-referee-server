@@ -382,7 +382,7 @@ func main() {
 	)
 
 	server := &http.Server{
-		Addr:              "127.0.0.1:" + port,
+		Addr:              ":" + port,
 		Handler:           referee.CORSMiddleware(allowedOrigins, mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
