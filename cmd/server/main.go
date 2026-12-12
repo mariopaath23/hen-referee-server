@@ -18,6 +18,8 @@ import (
 
 type App struct {
 	sessions *referee.SessionManager
+	apps     *referee.RefereeOAuthAppStore
+	tokens   *referee.RefereeOAuthTokenStore
 }
 
 func (a *App) userSession(w http.ResponseWriter, r *http.Request) (*referee.RefereeSession, bool) {
@@ -104,6 +106,90 @@ func requiredEnv(key string) string {
 		log.Fatalf("Missing required environment variable: %s", key)
 	}
 	return value
+}
+
+func (a *App) saveRefereeOAuthApp(w http.ResponseWriter, r *http.Request) {
+	userID, ok := referee.IdentityFromContext(r.Context())
+	if !ok || userID <= 0 {
+		http.Error(w, "Authentication required", http.StatusUnauthorized)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+
+	var request struct {
+		ClientID     string `json:"client_id"`
+		ClientSecret string `json:"client_secret"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+
+	if err := decoder.Decode(&request); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	request.ClientID = strings.TrimSpace(request.ClientID)
+
+	clientID, err := strconv.ParseInt(request.ClientID, 10, 64)
+	if err != nil || clientID <= 0 {
+		http.Error(w, "Invalid osu! OAuth Client ID", http.StatusBadRequest)
+		return
+	}
+
+	if strings.TrimSpace(request.ClientSecret) == "" {
+		http.Error(w, "OAuth Client Secret is required", http.StatusBadRequest)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	err = a.apps.Save(ctx, userID, referee.RefereeOAuthCredentials{
+		ClientID:     request.ClientID,
+		ClientSecret: request.ClientSecret,
+	})
+	if err != nil {
+		log.Printf("Could not save referee OAuth app for user %d: %v", userID, err)
+		http.Error(w, "Could not save referee OAuth application", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status": "saved",
+	})
+}
+
+func (a *App) deleteRefereeOAuthApp(w http.ResponseWriter, r *http.Request) {
+	userID, ok := referee.IdentityFromContext(r.Context())
+	if !ok || userID <= 0 {
+		http.Error(w, "Authentication required", http.StatusUnauthorized)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	// Stop the active connection and remove the in-memory session.
+	a.sessions.Remove(userID)
+
+	// Delete stored tokens first.
+	if err := a.tokens.Delete(ctx, userID); err != nil {
+		log.Printf("Could not delete referee OAuth tokens for user %d: %v", userID, err)
+		http.Error(w, "Could not delete referee OAuth tokens", http.StatusInternalServerError)
+		return
+	}
+
+	// Delete the encrypted OAuth application credentials.
+	if err := a.apps.Delete(ctx, userID); err != nil {
+		log.Printf("Could not delete referee OAuth app for user %d: %v", userID, err)
+		http.Error(w, "Could not delete referee OAuth application", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // Referee Operations
@@ -403,8 +489,6 @@ func main() {
 	)
 	defer stop()
 
-	clientID := requiredEnv("OSU_REFEREE_CLIENT_ID")
-	clientSecret := requiredEnv("OSU_REFEREE_CLIENT_SECRET")
 	redirectURI := requiredEnv("OSU_REFEREE_REDIRECT_URI")
 	apiKey := requiredEnv("REFEREE_API_KEY")
 	identitySecret := requiredEnv("IDENTITY_SIGNING_SECRET")
@@ -428,12 +512,16 @@ func main() {
 		log.Fatalf("Could not initialize referee OAuth state store: %v", err)
 	}
 
+	refereeApps, err := referee.NewRefereeOAuthAppStore(redisClient, encryptionKey)
+	if err != nil {
+		log.Fatalf("Could not initialize referee OAuth app store: %v", err)
+	}
+
 	sessions, err := referee.NewSessionManager(
 		ctx,
-		clientID,
-		clientSecret,
 		redirectURI,
 		refereeTokens,
+		refereeApps,
 	)
 	if err != nil {
 		log.Fatalf("Could not initialize referee sessions: %v", err)
@@ -442,7 +530,7 @@ func main() {
 	oauthHandler, err := referee.NewRefereeOAuthHandler(
 		sessions,
 		refereeStates,
-		clientID,
+		refereeApps,
 		redirectURI,
 	)
 	if err != nil {
@@ -476,7 +564,11 @@ func main() {
 		log.Fatalf("Could not initialize chat OAuth handler: %v", err)
 	}
 
-	app := &App{sessions: sessions}
+	app := &App{
+		sessions: sessions,
+		apps:     refereeApps,
+		tokens:   refereeTokens,
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", app.health)
@@ -511,6 +603,9 @@ func main() {
 		refereeAuth(http.HandlerFunc(app.handleGetPlaylistItemScores)),
 	)
 	mux.Handle("GET /event/stream", refereeAuth(http.HandlerFunc(app.eventStream)))
+
+	mux.Handle("PUT /oauth/app", refereeAuth(http.HandlerFunc(app.saveRefereeOAuthApp)))
+	mux.Handle("DELETE /oauth/app", refereeAuth(http.HandlerFunc(app.deleteRefereeOAuthApp)))
 
 	// Existing dedicated Chat OAuth routes.
 	mux.HandleFunc("GET /chat/oauth/callback", chatOAuthHandler.Callback)

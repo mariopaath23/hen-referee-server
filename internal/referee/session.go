@@ -97,10 +97,9 @@ func (s *RefereeSession) Stop() {
 }
 
 type SessionManager struct {
-	clientID     string
-	clientSecret string
-	redirectURI  string
-	store        *RefereeOAuthTokenStore
+	redirectURI string
+	store       *RefereeOAuthTokenStore
+	apps        *RefereeOAuthAppStore
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -111,28 +110,29 @@ type SessionManager struct {
 
 func NewSessionManager(
 	ctx context.Context,
-	clientID string,
-	clientSecret string,
 	redirectURI string,
 	store *RefereeOAuthTokenStore,
+	apps *RefereeOAuthAppStore,
 ) (*SessionManager, error) {
-	if clientID == "" || clientSecret == "" || redirectURI == "" {
-		return nil, errors.New("referee OAuth configuration is incomplete")
+	if redirectURI == "" {
+		return nil, errors.New("referee OAuth redirect URI is required")
 	}
 	if store == nil {
 		return nil, errors.New("referee OAuth token store is required")
+	}
+	if apps == nil {
+		return nil, errors.New("referee OAuth app store is required")
 	}
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	return &SessionManager{
-		clientID:     clientID,
-		clientSecret: clientSecret,
-		redirectURI:  redirectURI,
-		store:        store,
-		ctx:          sessionCtx,
-		cancel:       cancel,
-		sessions:     make(map[int64]*RefereeSession),
+		redirectURI: redirectURI,
+		store:       store,
+		apps:        apps,
+		ctx:         sessionCtx,
+		cancel:      cancel,
+		sessions:    make(map[int64]*RefereeSession),
 	}, nil
 }
 
@@ -148,10 +148,15 @@ func (m *SessionManager) Get(userID int64) (*RefereeSession, error) {
 		return session, nil
 	}
 
+	credentials, err := m.apps.Get(m.ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("get referee OAuth credentials: %w", err)
+	}
+
 	tokens, err := NewPersistentTokenManager(
 		m.ctx,
-		m.clientID,
-		m.clientSecret,
+		credentials.ClientID,
+		credentials.ClientSecret,
 		userID,
 		m.redirectURI,
 		m.store,

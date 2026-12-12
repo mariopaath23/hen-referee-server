@@ -14,27 +14,27 @@ import (
 type RefereeOAuthHandler struct {
 	sessions    *SessionManager
 	states      *RefereeOAuthStateStore
-	clientID    string
+	apps        *RefereeOAuthAppStore
 	redirectURI string
 }
 
 func NewRefereeOAuthHandler(
 	sessions *SessionManager,
 	states *RefereeOAuthStateStore,
-	clientID string,
+	apps *RefereeOAuthAppStore,
 	redirectURI string,
 ) (*RefereeOAuthHandler, error) {
-	if sessions == nil || states == nil {
+	if sessions == nil || states == nil || apps == nil {
 		return nil, errors.New("referee OAuth dependencies are required")
 	}
-	if clientID == "" || redirectURI == "" {
-		return nil, errors.New("referee OAuth configuration is incomplete")
+	if !validateRefereeRedirectURI(redirectURI) {
+		return nil, errors.New("invalid referee OAuth redirect URI")
 	}
 
 	return &RefereeOAuthHandler{
 		sessions:    sessions,
 		states:      states,
-		clientID:    clientID,
+		apps:        apps,
 		redirectURI: redirectURI,
 	}, nil
 }
@@ -48,14 +48,23 @@ func (h *RefereeOAuthHandler) Authorize(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	state, err := h.states.Create(r.Context(), userID)
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	credentials, err := h.apps.Get(ctx, userID)
+	if err != nil {
+		http.Error(w, "Referee OAuth application is not configured", http.StatusBadRequest)
+		return
+	}
+
+	state, err := h.states.Create(ctx, userID, credentials.ClientID)
 	if err != nil {
 		http.Error(w, "Could not create OAuth state", http.StatusInternalServerError)
 		return
 	}
 
 	values := url.Values{}
-	values.Set("client_id", h.clientID)
+	values.Set("client_id", credentials.ClientID)
 	values.Set("redirect_uri", h.redirectURI)
 	values.Set("response_type", "code")
 	values.Set("scope", "identify public multiplayer.write_manage")
@@ -74,15 +83,11 @@ func (h *RefereeOAuthHandler) Authorize(w http.ResponseWriter, r *http.Request) 
 	http.Redirect(w, r, authorizationURL, http.StatusFound)
 }
 
-// Callback resolves the website user from the one-time OAuth state.
+// Callback resolves the website user and OAuth application from the one-time state.
 // It must NOT require IdentityMiddleware because osu! redirects here.
 func (h *RefereeOAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	if oauthError := r.URL.Query().Get("error"); oauthError != "" {
-		http.Error(
-			w,
-			"osu! authorization failed: "+oauthError,
-			http.StatusBadRequest,
-		)
+		http.Error(w, "osu! authorization failed: "+oauthError, http.StatusBadRequest)
 		return
 	}
 
@@ -94,18 +99,32 @@ func (h *RefereeOAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userID, err := h.states.Consume(r.Context(), state)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+
+	stateData, err := h.states.Consume(ctx, state)
 	if err != nil {
 		http.Error(w, "Invalid or expired OAuth state", http.StatusBadRequest)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
+	credentials, err := h.apps.Get(ctx, stateData.UserID)
+	if err != nil || credentials.ClientID != stateData.ClientID {
+		http.Error(w, "Referee OAuth application configuration changed or is unavailable", http.StatusBadRequest)
+		return
+	}
 
-	session, err := h.sessions.Get(userID)
-	if session == nil {
+	session, err := h.sessions.Get(stateData.UserID)
+	if err != nil || session == nil {
 		http.Error(w, "Could not initialize referee session", http.StatusInternalServerError)
+		return
+	}
+
+	if err := session.Tokens.SetOAuthCredentials(
+		credentials.ClientID,
+		credentials.ClientSecret,
+	); err != nil {
+		http.Error(w, "Could not configure referee OAuth credentials", http.StatusInternalServerError)
 		return
 	}
 
@@ -130,10 +149,9 @@ func (h *RefereeOAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.redirectResult(w, "success")
+	h.redirectResult(w, r, "success")
 }
 
-// Keep this helper available for validating callback configuration.
 func validateRefereeRedirectURI(value string) bool {
 	parsed, err := url.Parse(value)
 	return err == nil &&
@@ -142,7 +160,7 @@ func validateRefereeRedirectURI(value string) bool {
 		strings.TrimSpace(value) == value
 }
 
-func (h *RefereeOAuthHandler) redirectResult(w http.ResponseWriter, status string) {
+func (h *RefereeOAuthHandler) redirectResult(w http.ResponseWriter, r *http.Request, status string) {
 	frontendURL := strings.TrimRight(os.Getenv("FRONTEND_URL"), "/")
 	if frontendURL == "" {
 		http.Error(w, "Frontend URL is not configured", http.StatusInternalServerError)
@@ -161,5 +179,5 @@ func (h *RefereeOAuthHandler) redirectResult(w http.ResponseWriter, status strin
 	query.Set("referee_oauth", status)
 	target.RawQuery = query.Encode()
 
-	http.Redirect(w, nil, target.String(), http.StatusSeeOther)
+	http.Redirect(w, r, target.String(), http.StatusSeeOther)
 }

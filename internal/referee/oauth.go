@@ -80,6 +80,20 @@ func (m *TokenManager) AccessToken() string {
 	return m.accessToken
 }
 
+func (m *TokenManager) SetOAuthCredentials(clientID, clientSecret string) error {
+	if strings.TrimSpace(clientID) == "" || strings.TrimSpace(clientSecret) == "" {
+		return fmt.Errorf("referee OAuth credentials are incomplete")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.clientID = clientID
+	m.clientSecret = clientSecret
+
+	return nil
+}
+
 func (m *TokenManager) saveTokens(tokens oauthTokenResponse) error {
 	if tokens.AccessToken == "" || tokens.RefreshToken == "" {
 		return fmt.Errorf("osu! returned an incomplete token response")
@@ -119,9 +133,14 @@ func (m *TokenManager) saveTokens(tokens oauthTokenResponse) error {
 }
 
 func (m *TokenManager) exchangeCode(ctx context.Context, code string) (oauthTokenResponse, error) {
+	m.mu.RLock()
+	clientID := m.clientID
+	clientSecret := m.clientSecret
+	m.mu.RUnlock()
+
 	values := url.Values{}
-	values.Set("client_id", m.clientID)
-	values.Set("client_secret", m.clientSecret)
+	values.Set("client_id", clientID)
+	values.Set("client_secret", clientSecret)
 	values.Set("code", code)
 	values.Set("grant_type", "authorization_code")
 	values.Set("redirect_uri", m.redirectURI)

@@ -19,6 +19,7 @@ var ErrInvalidRefereeOAuthState = errors.New("invalid or expired referee OAuth s
 
 type RefereeOAuthState struct {
 	UserID    int64     `json:"user_id"`
+	ClientID  string    `json:"client_id"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -37,9 +38,10 @@ func NewRefereeOAuthStateStore(redis chatOAuthStateRedis) (*RefereeOAuthStateSto
 func (s *RefereeOAuthStateStore) Create(
 	ctx context.Context,
 	userID int64,
+	clientID string,
 ) (string, error) {
-	if userID <= 0 {
-		return "", errors.New("invalid user ID")
+	if userID <= 0 || clientID == "" {
+		return "", errors.New("invalid referee OAuth state parameters")
 	}
 
 	for range 3 {
@@ -52,6 +54,7 @@ func (s *RefereeOAuthStateStore) Create(
 
 		value := RefereeOAuthState{
 			UserID:    userID,
+			ClientID:  clientID,
 			CreatedAt: time.Now().UTC(),
 		}
 
@@ -76,13 +79,13 @@ func (s *RefereeOAuthStateStore) Create(
 func (s *RefereeOAuthStateStore) Consume(
 	ctx context.Context,
 	state string,
-) (int64, error) {
+) (RefereeOAuthState, error) {
 	if len(state) != 64 {
-		return 0, ErrInvalidRefereeOAuthState
+		return RefereeOAuthState{}, ErrInvalidRefereeOAuthState
 	}
 
 	if _, err := hex.DecodeString(state); err != nil {
-		return 0, ErrInvalidRefereeOAuthState
+		return RefereeOAuthState{}, ErrInvalidRefereeOAuthState
 	}
 
 	var value RefereeOAuthState
@@ -93,16 +96,19 @@ func (s *RefereeOAuthStateStore) Consume(
 		&value,
 	)
 	if err != nil {
-		return 0, fmt.Errorf("consume referee OAuth state: %w", err)
+		return RefereeOAuthState{}, fmt.Errorf("consume referee OAuth state: %w", err)
 	}
 
-	if !found || value.UserID <= 0 || value.CreatedAt.IsZero() {
-		return 0, ErrInvalidRefereeOAuthState
+	if !found ||
+		value.UserID <= 0 ||
+		value.ClientID == "" ||
+		value.CreatedAt.IsZero() {
+		return RefereeOAuthState{}, ErrInvalidRefereeOAuthState
 	}
 
 	if time.Since(value.CreatedAt) > refereeOAuthStateTTL {
-		return 0, ErrInvalidRefereeOAuthState
+		return RefereeOAuthState{}, ErrInvalidRefereeOAuthState
 	}
 
-	return value.UserID, nil
+	return value, nil
 }

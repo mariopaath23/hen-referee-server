@@ -24,6 +24,11 @@ type RoomJoinedResponse struct {
 	Name            string `json:"name"`
 	Password        string `json:"password"`
 	MaxParticipants int    `json:"max_participants"`
+
+	Players  json.RawMessage `json:"players"`
+	State    json.RawMessage `json:"state"`
+	Playlist json.RawMessage `json:"playlist"`
+	Referees json.RawMessage `json:"referees"`
 }
 
 func CreateRoom(
