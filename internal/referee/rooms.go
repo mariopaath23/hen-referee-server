@@ -168,3 +168,39 @@ func CloseRoom(
 		return fmt.Errorf("CloseRoom invocation timed out: %w", invokeCtx.Err())
 	}
 }
+
+func InvitePlayer(
+	ctx context.Context,
+	client signalr.Client,
+	roomID int64,
+	userID int,
+) error {
+	if client == nil || client.State() != signalr.ClientConnected {
+		return fmt.Errorf("referee hub is not connected")
+	}
+
+	if roomID <= 0 {
+		return fmt.Errorf("invalid room ID")
+	}
+
+	if userID <= 0 {
+		return fmt.Errorf("invalid user ID")
+	}
+
+	invokeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	resultChannel := client.Invoke("InvitePlayer", roomID, userID)
+
+	select {
+	case result := <-resultChannel:
+		if result.Error != nil {
+			return fmt.Errorf("InvitePlayer invocation failed: %w", result.Error)
+		}
+
+		return nil
+
+	case <-invokeCtx.Done():
+		return fmt.Errorf("InvitePlayer invocation timed out: %w", invokeCtx.Err())
+	}
+}

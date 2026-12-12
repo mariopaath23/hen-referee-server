@@ -47,8 +47,8 @@ func NewRedisClient(redisURL, token string) (*RedisClient, error) {
 }
 
 func NewRedisClientFromEnv() (*RedisClient, error) {
-	redisURL := os.Getenv("UPSTASH_REDIS_REST_URL")
-	token := os.Getenv("UPSTASH_REDIS_REST_TOKEN")
+	redisURL := os.Getenv("REDIS_GATEWAY_URL")
+	token := os.Getenv("REDIS_GATEWAY_TOKEN")
 
 	return NewRedisClient(redisURL, token)
 }
@@ -87,9 +87,13 @@ func (r *RedisClient) command(
 	}
 	defer resp.Body.Close()
 
-	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	if err != nil {
 		return nil, fmt.Errorf("read Redis response: %w", err)
+	}
+
+	if len(responseBody) > 1<<20 {
+		return nil, errors.New("Redis response exceeds 1 MB limit")
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

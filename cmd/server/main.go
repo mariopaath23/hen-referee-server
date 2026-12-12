@@ -273,6 +273,58 @@ func (a *App) joinRoom(w http.ResponseWriter, r *http.Request) {
 	log.Printf("Joined room successfully: room_id=%d", room.RoomID)
 }
 
+func (a *App) invitePlayer(w http.ResponseWriter, r *http.Request) {
+	roomID, err := strconv.ParseInt(r.PathValue("roomID"), 10, 64)
+	if err != nil || roomID <= 0 {
+		http.Error(w, "Invalid room ID", http.StatusBadRequest)
+		return
+	}
+
+	var request struct {
+		UserID int `json:"user_id"`
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+
+	if err := decoder.Decode(&request); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	if request.UserID <= 0 {
+		http.Error(w, "Invalid user ID", http.StatusBadRequest)
+		return
+	}
+
+	err = referee.InvitePlayer(
+		r.Context(),
+		a.getClient(),
+		roomID,
+		request.UserID,
+	)
+	if err != nil {
+		log.Printf(
+			"Player invitation failed: room_id=%d user_id=%d error=%v",
+			roomID,
+			request.UserID,
+			err,
+		)
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	log.Printf(
+		"Player invited successfully: room_id=%d user_id=%d",
+		roomID,
+		request.UserID,
+	)
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *App) closeRoom(w http.ResponseWriter, r *http.Request) {
 	roomID, err := strconv.ParseInt(r.PathValue("roomID"), 10, 64)
 	if err != nil || roomID <= 0 {
@@ -317,6 +369,7 @@ func main() {
 	}
 
 	apiKey := requiredEnv("REFEREE_API_KEY")
+	identitySecret := requiredEnv("IDENTITY_SIGNING_SECRET")
 
 	tokens := referee.NewTokenManager(
 		clientID,
@@ -332,6 +385,48 @@ func main() {
 	)
 
 	broadcaster := referee.NewBroadcaster()
+
+	redisClient, err := referee.NewRedisClientFromEnv()
+	if err != nil {
+		log.Fatalf("Could not initialize Redis client: %v", err)
+	}
+
+	if err := redisClient.Ping(ctx); err != nil {
+		log.Fatalf("Could not connect to Redis: %v", err)
+	}
+
+	encryptionKey := requiredEnv("CHAT_OAUTH_ENCRYPTION_KEY")
+
+	chatOAuthApps, err := referee.NewChatOAuthAppStore(
+		redisClient,
+		encryptionKey,
+	)
+	if err != nil {
+		log.Fatalf("Could not initialize chat OAuth app store: %v", err)
+	}
+
+	chatOAuthTokens, err := referee.NewChatOAuthTokenStore(
+		redisClient,
+		encryptionKey,
+	)
+	if err != nil {
+		log.Fatalf("Could not initialize chat OAuth token store: %v", err)
+	}
+
+	chatOAuthStates, err := referee.NewChatOAuthStateStore(redisClient)
+	if err != nil {
+		log.Fatalf("Could not initialize chat OAuth state store: %v", err)
+	}
+
+	chatOAuthHandler, err := referee.NewChatOAuthHandler(
+		chatOAuthApps,
+		chatOAuthTokens,
+		chatOAuthStates,
+		requiredEnv("CHAT_OAUTH_REDIRECT_URI"),
+	)
+	if err != nil {
+		log.Fatalf("Could not initialize chat OAuth handler: %v", err)
+	}
 
 	app := &App{
 		api:         referee.NewAPIClient(tokens),
@@ -349,9 +444,25 @@ func main() {
 		return referee.APIKeyMiddleware(apiKey, handler)
 	}
 
+	identity := func(handler http.Handler) http.Handler {
+		return referee.IdentityMiddleware(identitySecret, handler)
+	}
+
+	chatAuth := func(handler http.Handler) http.Handler {
+		return auth(identity(handler))
+	}
+
 	// Referee Endpoints
 	mux.Handle("POST /rooms", auth(http.HandlerFunc(app.createRoom)))
 	mux.Handle("POST /rooms/{roomID}/join", auth(http.HandlerFunc(app.joinRoom)))
+	mux.Handle(
+		"POST /rooms/{roomID}/invite",
+		auth(http.HandlerFunc(app.invitePlayer)),
+	)
+	mux.Handle(
+		"POST /chat/send",
+		chatAuth(http.HandlerFunc(chatOAuthHandler.SendMessage)),
+	)
 
 	mux.Handle("GET /rooms", auth(http.HandlerFunc(app.listRooms)))
 	mux.Handle("GET /rooms/{roomID}", auth(http.HandlerFunc(app.getRoom)))
@@ -365,10 +476,24 @@ func main() {
 		"GET /event/stream",
 		auth(http.HandlerFunc(app.broadcaster.ServeSSE)),
 	)
+	mux.HandleFunc("GET /chat/oauth/callback", chatOAuthHandler.Callback)
+	mux.Handle("GET /chat/oauth/authorize",
+		chatAuth(http.HandlerFunc(chatOAuthHandler.Authorize)),
+	)
+	mux.Handle("GET /chat/oauth/status",
+		chatAuth(http.HandlerFunc(chatOAuthHandler.Status)),
+	)
+
+	mux.Handle("PUT /chat/oauth/app",
+		chatAuth(http.HandlerFunc(chatOAuthHandler.SaveApp)),
+	)
 
 	mux.Handle(
 		"DELETE /rooms/{roomID}",
 		auth(http.HandlerFunc(app.closeRoom)),
+	)
+	mux.Handle("DELETE /chat/oauth",
+		chatAuth(http.HandlerFunc(chatOAuthHandler.Delete)),
 	)
 
 	port := os.Getenv("PORT")
