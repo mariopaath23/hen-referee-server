@@ -423,6 +423,7 @@ func main() {
 		chatOAuthTokens,
 		chatOAuthStates,
 		requiredEnv("CHAT_OAUTH_REDIRECT_URI"),
+		requiredEnv("CHAT_OAUTH_FRONTEND_URL"),
 	)
 	if err != nil {
 		log.Fatalf("Could not initialize chat OAuth handler: %v", err)

@@ -18,6 +18,7 @@ const (
 	testChatUserID    int64 = 456
 	testEncryptionKey       = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	testRedirectURI         = "https://referee.example.com/chat/oauth/callback"
+	testFrontendURL         = "https://sba-osu.web.id"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -46,7 +47,7 @@ func newTestChatOAuthHandler(t *testing.T) (*ChatOAuthHandler, *fakeChatOAuthRed
 		t.Fatal(err)
 	}
 
-	handler, err := NewChatOAuthHandler(apps, tokens, states, testRedirectURI)
+	handler, err := NewChatOAuthHandler(apps, tokens, states, testRedirectURI, testFrontendURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +249,13 @@ func TestChatOAuthHandlerCallbackSuccess(t *testing.T) {
 
 	handler.Callback(rec, req)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected status %d, got %d: %s", http.StatusOK, rec.Code, rec.Body.String())
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected status %d, got %d: %s",
+			http.StatusSeeOther, rec.Code, rec.Body.String())
+	}
+
+	if got := rec.Header().Get("Location"); got != testFrontendURL+"?chat_oauth=success" {
+		t.Fatalf("unexpected redirect location: %s", got)
 	}
 
 	tokens, err := handler.tokens.Get(context.Background(), testWebsiteUserID)
@@ -294,8 +300,13 @@ func TestChatOAuthHandlerCallbackRejectsInvalidState(t *testing.T) {
 
 	handler.Callback(rec, req)
 
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, rec.Code)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected status %d, got %d: %s",
+			http.StatusSeeOther, rec.Code, rec.Body.String())
+	}
+
+	if got := rec.Header().Get("Location"); got != testFrontendURL+"?chat_oauth=error" {
+		t.Fatalf("unexpected redirect location: %s", got)
 	}
 }
 
@@ -339,8 +350,13 @@ func TestChatOAuthHandlerCallbackOAuthDenied(t *testing.T) {
 
 	handler.Callback(rec, req)
 
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected status %d, got %d", http.StatusBadRequest, rec.Code)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected status %d, got %d: %s",
+			http.StatusSeeOther, rec.Code, rec.Body.String())
+	}
+
+	if got := rec.Header().Get("Location"); got != testFrontendURL+"?chat_oauth=denied" {
+		t.Fatalf("unexpected redirect location: %s", got)
 	}
 
 	_, err = handler.states.Consume(context.Background(), state)

@@ -18,6 +18,7 @@ type ChatOAuthHandler struct {
 	tokens      *ChatOAuthTokenStore
 	states      *ChatOAuthStateStore
 	redirectURI string
+	frontendURL string
 	httpClient  *http.Client
 	refreshMu   sync.Mutex
 }
@@ -45,6 +46,7 @@ func NewChatOAuthHandler(
 	tokens *ChatOAuthTokenStore,
 	states *ChatOAuthStateStore,
 	redirectURI string,
+	frontendURL string,
 ) (*ChatOAuthHandler, error) {
 	if apps == nil || tokens == nil || states == nil {
 		return nil, errors.New("chat OAuth stores are required")
@@ -55,11 +57,23 @@ func NewChatOAuthHandler(
 		return nil, errors.New("chat OAuth redirect URI is required")
 	}
 
+	frontendURL = strings.TrimRight(strings.TrimSpace(frontendURL), "/")
+	parsedFrontendURL, err := url.Parse(frontendURL)
+	if err != nil ||
+		parsedFrontendURL.Scheme != "https" ||
+		parsedFrontendURL.Host == "" ||
+		parsedFrontendURL.User != nil ||
+		parsedFrontendURL.RawQuery != "" ||
+		parsedFrontendURL.Fragment != "" {
+		return nil, errors.New("a valid HTTPS chat OAuth frontend URL is required")
+	}
+
 	return &ChatOAuthHandler{
 		apps:        apps,
 		tokens:      tokens,
 		states:      states,
 		redirectURI: redirectURI,
+		frontendURL: frontendURL,
 		httpClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -304,11 +318,29 @@ func (h *ChatOAuthHandler) getChatAccount(
 	return account, nil
 }
 
+func (h *ChatOAuthHandler) redirectFrontend(
+	w http.ResponseWriter,
+	r *http.Request,
+	status string,
+) {
+	destination, err := url.Parse(h.frontendURL)
+	if err != nil {
+		http.Error(w, "invalid frontend redirect URL", http.StatusInternalServerError)
+		return
+	}
+
+	query := destination.Query()
+	query.Set("chat_oauth", status)
+	destination.RawQuery = query.Encode()
+
+	http.Redirect(w, r, destination.String(), http.StatusSeeOther)
+}
+
 // GET /chat/oauth/callback
 func (h *ChatOAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
 	if state == "" {
-		http.Error(w, "missing OAuth state", http.StatusBadRequest)
+		h.redirectFrontend(w, r, "error")
 		return
 	}
 
@@ -316,36 +348,36 @@ func (h *ChatOAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	// This makes the callback single-use.
 	userID, err := h.states.Consume(r.Context(), state)
 	if err != nil {
-		http.Error(w, "invalid or expired OAuth state", http.StatusBadRequest)
+		h.redirectFrontend(w, r, "error")
 		return
 	}
 
 	if oauthError := r.URL.Query().Get("error"); oauthError != "" {
-		http.Error(w, "osu! authorization was denied", http.StatusBadRequest)
+		h.redirectFrontend(w, r, "denied")
 		return
 	}
 
 	code := r.URL.Query().Get("code")
 	if code == "" {
-		http.Error(w, "missing authorization code", http.StatusBadRequest)
+		h.redirectFrontend(w, r, "error")
 		return
 	}
 
 	credentials, err := h.apps.Get(r.Context(), userID)
 	if err != nil {
-		http.Error(w, "could not load OAuth application", http.StatusInternalServerError)
+		h.redirectFrontend(w, r, "error")
 		return
 	}
 
 	tokenResponse, err := h.exchangeCode(r, credentials, code)
 	if err != nil {
-		http.Error(w, "could not exchange OAuth authorization code", http.StatusBadGateway)
+		h.redirectFrontend(w, r, "error")
 		return
 	}
 
 	account, err := h.getChatAccount(r, tokenResponse.AccessToken)
 	if err != nil {
-		http.Error(w, "could not identify authorized osu! account", http.StatusBadGateway)
+		h.redirectFrontend(w, r, "error")
 		return
 	}
 
@@ -358,17 +390,11 @@ func (h *ChatOAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.tokens.Save(r.Context(), userID, tokens); err != nil {
-		http.Error(w, "could not save chat OAuth tokens", http.StatusInternalServerError)
+		h.redirectFrontend(w, r, "error")
 		return
 	}
 
-	chatOAuthJSON(w, http.StatusOK, map[string]any{
-		"connected": true,
-		"user": map[string]any{
-			"id":       account.ID,
-			"username": account.Username,
-		},
-	})
+	h.redirectFrontend(w, r, "success")
 }
 
 func (h *ChatOAuthHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
