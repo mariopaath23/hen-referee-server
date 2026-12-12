@@ -39,6 +39,7 @@ type TokenManager struct {
 	redirectURI  string
 	httpClient   *http.Client
 
+	store        *RefereeOAuthTokenStore
 	mu           sync.RWMutex
 	accessToken  string
 	refreshToken string
@@ -84,10 +85,30 @@ func (m *TokenManager) saveTokens(tokens oauthTokenResponse) error {
 		return fmt.Errorf("osu! returned an incomplete token response")
 	}
 
+	expiresAt := time.Now().Add(
+		time.Duration(tokens.ExpiresIn) * time.Second,
+	)
+
+	if m.store != nil {
+		err := m.store.Save(
+			context.Background(),
+			m.ownerID,
+			RefereeOAuthTokens{
+				AccessToken:  tokens.AccessToken,
+				RefreshToken: tokens.RefreshToken,
+				ExpiresAt:    expiresAt,
+				OsuUserID:    m.ownerID,
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("persist referee OAuth tokens: %w", err)
+		}
+	}
+
 	m.mu.Lock()
 	m.accessToken = tokens.AccessToken
 	m.refreshToken = tokens.RefreshToken
-	m.expiresAt = time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+	m.expiresAt = expiresAt
 	m.mu.Unlock()
 
 	m.readyOnce.Do(func() {
@@ -223,9 +244,29 @@ func (m *TokenManager) RefreshIfNeeded(ctx context.Context) error {
 		return fmt.Errorf("osu! returned an incomplete refreshed token response")
 	}
 
+	expiresAt := time.Now().Add(
+		time.Duration(tokens.ExpiresIn) * time.Second,
+	)
+
+	if m.store != nil {
+		err := m.store.Save(
+			ctx,
+			m.ownerID,
+			RefereeOAuthTokens{
+				AccessToken:  tokens.AccessToken,
+				RefreshToken: tokens.RefreshToken,
+				ExpiresAt:    expiresAt,
+				OsuUserID:    m.ownerID,
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("persist refreshed referee OAuth tokens: %w", err)
+		}
+	}
+
 	m.accessToken = tokens.AccessToken
 	m.refreshToken = tokens.RefreshToken
-	m.expiresAt = time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+	m.expiresAt = expiresAt
 
 	return nil
 }
@@ -368,4 +409,48 @@ func ParseOwnerID(value string) (int64, error) {
 		return 0, fmt.Errorf("OSU_REFEREE_OWNER_ID must be a valid positive osu! user ID")
 	}
 	return id, nil
+}
+
+func NewPersistentTokenManager(
+	ctx context.Context,
+	clientID string,
+	clientSecret string,
+	userID int64,
+	redirectURI string,
+	store *RefereeOAuthTokenStore,
+) (*TokenManager, error) {
+	if userID <= 0 {
+		return nil, fmt.Errorf("invalid referee user ID")
+	}
+	if store == nil {
+		return nil, fmt.Errorf("referee OAuth token store is required")
+	}
+
+	manager := NewTokenManager(
+		clientID,
+		clientSecret,
+		userID,
+		redirectURI,
+	)
+	manager.store = store
+
+	stored, err := store.Get(ctx, userID)
+	if err != nil {
+		if err == ErrRefereeOAuthTokenNotFound {
+			return manager, nil
+		}
+		return nil, fmt.Errorf("restore referee OAuth tokens: %w", err)
+	}
+
+	manager.mu.Lock()
+	manager.accessToken = stored.AccessToken
+	manager.refreshToken = stored.RefreshToken
+	manager.expiresAt = stored.ExpiresAt
+	manager.mu.Unlock()
+
+	manager.readyOnce.Do(func() {
+		close(manager.ready)
+	})
+
+	return manager, nil
 }

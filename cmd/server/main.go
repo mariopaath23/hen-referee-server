@@ -9,7 +9,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -18,22 +17,54 @@ import (
 )
 
 type App struct {
-	mu          sync.RWMutex
-	client      signalr.Client
-	api         *referee.APIClient
-	broadcaster *referee.Broadcaster
+	sessions *referee.SessionManager
 }
 
-func (a *App) setClient(client signalr.Client) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client = client
+func (a *App) userSession(w http.ResponseWriter, r *http.Request) (*referee.RefereeSession, bool) {
+	userID, ok := referee.IdentityFromContext(r.Context())
+	if !ok || userID <= 0 {
+		http.Error(w, "Authentication required", http.StatusUnauthorized)
+		return nil, false
+	}
+
+	session, err := a.sessions.Get(userID)
+	if session == nil {
+		log.Printf("Could not initialize referee session for user %d: %v", userID, err)
+		http.Error(w, "Could not initialize referee session", http.StatusServiceUnavailable)
+		return nil, false
+	}
+
+	// A restored SignalR connection may fail while the user's REST API
+	// session is still usable. Hub-dependent handlers check connectivity.
+	if err != nil {
+		log.Printf("Referee session initialization warning for user %d: %v", userID, err)
+	}
+
+	return session, true
 }
 
-func (a *App) getClient() signalr.Client {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.client
+func (a *App) hubSession(w http.ResponseWriter, r *http.Request) (*referee.RefereeSession, signalr.Client, bool) {
+	session, ok := a.userSession(w, r)
+	if !ok {
+		return nil, nil, false
+	}
+
+	client := session.Client()
+	if client == nil || client.State() != signalr.ClientConnected {
+		if err := session.Reconnect(); err != nil {
+			log.Printf("Referee Hub connection unavailable for user %d: %v", session.UserID, err)
+			http.Error(w, "Referee Hub is not connected", http.StatusServiceUnavailable)
+			return nil, nil, false
+		}
+		client = session.Client()
+	}
+
+	if client == nil || client.State() != signalr.ClientConnected {
+		http.Error(w, "Referee Hub is not connected", http.StatusServiceUnavailable)
+		return nil, nil, false
+	}
+
+	return session, client, true
 }
 
 func (a *App) health(w http.ResponseWriter, r *http.Request) {
@@ -47,12 +78,15 @@ func (a *App) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) readiness(w http.ResponseWriter, r *http.Request) {
-	client := a.getClient()
-	connected := client != nil &&
-		client.State() == signalr.ClientConnected
+	session, ok := a.userSession(w, r)
+	if !ok {
+		return
+	}
+
+	client := session.Client()
+	connected := client != nil && client.State() == signalr.ClientConnected
 
 	w.Header().Set("Content-Type", "application/json")
-
 	if !connected {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
@@ -60,6 +94,7 @@ func (a *App) readiness(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"service":   "sba-osu-referee-service",
 		"connected": connected,
+		"user_id":   session.UserID,
 	})
 }
 
@@ -72,33 +107,31 @@ func requiredEnv(key string) string {
 }
 
 // Referee Operations
+
 func (a *App) createRoom(w http.ResponseWriter, r *http.Request) {
 	var request referee.MakeRoomRequest
-
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		http.Error(w, "Invalid JSON request", http.StatusBadRequest)
 		return
 	}
 
-	client := a.getClient()
+	session, client, ok := a.hubSession(w, r)
+	if !ok {
+		return
+	}
 
 	room, err := referee.CreateRoom(r.Context(), client, request)
 	if err != nil {
-		log.Printf("Room creation failed: %v", err)
+		log.Printf("Room creation failed for user %d: %v", session.UserID, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-
 	_ = json.NewEncoder(w).Encode(room)
 
-	log.Printf(
-		"Room created successfully: room_id=%d name=%q",
-		room.RoomID,
-		room.Name,
-	)
+	log.Printf("Room created: user_id=%d room_id=%d name=%q", session.UserID, room.RoomID, room.Name)
 }
 
 func (a *App) getRoom(w http.ResponseWriter, r *http.Request) {
@@ -108,12 +141,17 @@ func (a *App) getRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	session, ok := a.userSession(w, r)
+	if !ok {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	room, err := a.api.GetRoom(ctx, roomID)
+	room, err := session.API.GetRoom(ctx, roomID)
 	if err != nil {
-		log.Printf("Room retrieval failed: room_id=%d error=%v", roomID, err)
+		log.Printf("Room retrieval failed: user_id=%d room_id=%d error=%v", session.UserID, roomID, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -125,7 +163,6 @@ func (a *App) getRoom(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleGetRoomEvents(w http.ResponseWriter, r *http.Request) {
 	params := r.URL.Query()
-
 	if err := referee.ValidateRoomEventsQuery(params); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -137,21 +174,25 @@ func (a *App) handleGetRoomEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	session, ok := a.userSession(w, r)
+	if !ok {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	events, err := a.api.GetRoomEvents(ctx, roomID, params)
+	events, err := session.API.GetRoomEvents(ctx, roomID, params)
 	if err != nil {
-		log.Printf("get room events: %v", err)
+		log.Printf("Get room events failed for user %d: %v", session.UserID, err)
 		http.Error(w, "failed to retrieve room events", http.StatusBadGateway)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-
 	if _, err := w.Write(events); err != nil {
-		log.Printf("write room events response: %v", err)
+		log.Printf("Write room events response: %v", err)
 	}
 }
 
@@ -163,27 +204,30 @@ func (a *App) handleGetRoomLeaderboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	params := r.URL.Query()
-
 	if err := referee.ValidateRoomLeaderboardQuery(params); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	session, ok := a.userSession(w, r)
+	if !ok {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	result, err := a.api.GetRoomLeaderboard(ctx, roomID, params)
+	result, err := session.API.GetRoomLeaderboard(ctx, roomID, params)
 	if err != nil {
-		log.Printf("Failed to retrieve room leaderboard: %v", err)
+		log.Printf("Get room leaderboard failed for user %d: %v", session.UserID, err)
 		http.Error(w, "failed to retrieve room leaderboard", http.StatusBadGateway)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-
 	if _, err := w.Write(result); err != nil {
-		log.Printf("Failed to write room leaderboard response: %v", err)
+		log.Printf("Write room leaderboard response: %v", err)
 	}
 }
 
@@ -201,49 +245,51 @@ func (a *App) handleGetPlaylistItemScores(w http.ResponseWriter, r *http.Request
 	}
 
 	params := r.URL.Query()
-
 	if err := referee.ValidatePlaylistItemScoresQuery(params); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	session, ok := a.userSession(w, r)
+	if !ok {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	result, err := a.api.GetPlaylistItemScores(
-		ctx,
-		roomID,
-		playlistID,
-		params,
-	)
+	result, err := session.API.GetPlaylistItemScores(ctx, roomID, playlistID, params)
 	if err != nil {
-		log.Printf("Failed to retrieve playlist item scores: %v", err)
+		log.Printf("Get playlist item scores failed for user %d: %v", session.UserID, err)
 		http.Error(w, "failed to retrieve playlist item scores", http.StatusBadGateway)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-
 	if _, err := w.Write(result); err != nil {
-		log.Printf("Failed to write playlist item scores response: %v", err)
+		log.Printf("Write playlist item scores response: %v", err)
 	}
 }
 
 func (a *App) listRooms(w http.ResponseWriter, r *http.Request) {
 	params := r.URL.Query()
-
 	if err := referee.ValidateRoomQuery(params); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	session, ok := a.userSession(w, r)
+	if !ok {
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	rooms, err := a.api.ListRooms(ctx, params)
+	rooms, err := session.API.ListRooms(ctx, params)
 	if err != nil {
-		log.Printf("Room listing failed: %v", err)
+		log.Printf("Room listing failed for user %d: %v", session.UserID, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -260,17 +306,21 @@ func (a *App) joinRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	room, err := referee.JoinRoom(r.Context(), a.getClient(), roomID)
+	session, client, ok := a.hubSession(w, r)
+	if !ok {
+		return
+	}
+
+	room, err := referee.JoinRoom(r.Context(), client, roomID)
 	if err != nil {
-		log.Printf("Room join failed: room_id=%d error=%v", roomID, err)
+		log.Printf("Room join failed: user_id=%d room_id=%d error=%v", session.UserID, roomID, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(room)
-
-	log.Printf("Joined room successfully: room_id=%d", room.RoomID)
+	log.Printf("User %d joined room %d", session.UserID, room.RoomID)
 }
 
 func (a *App) invitePlayer(w http.ResponseWriter, r *http.Request) {
@@ -285,7 +335,6 @@ func (a *App) invitePlayer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 
@@ -293,35 +342,26 @@ func (a *App) invitePlayer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-
 	if request.UserID <= 0 {
 		http.Error(w, "Invalid user ID", http.StatusBadRequest)
 		return
 	}
 
-	err = referee.InvitePlayer(
-		r.Context(),
-		a.getClient(),
-		roomID,
-		request.UserID,
-	)
+	session, client, ok := a.hubSession(w, r)
+	if !ok {
+		return
+	}
+
+	err = referee.InvitePlayer(r.Context(), client, roomID, request.UserID)
 	if err != nil {
-		log.Printf(
-			"Player invitation failed: room_id=%d user_id=%d error=%v",
-			roomID,
-			request.UserID,
-			err,
-		)
+		log.Printf("Player invitation failed: user_id=%d room_id=%d target_user_id=%d error=%v",
+			session.UserID, roomID, request.UserID, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
-	log.Printf(
-		"Player invited successfully: room_id=%d user_id=%d",
-		roomID,
-		request.UserID,
-	)
-
+	log.Printf("Player invited: user_id=%d room_id=%d target_user_id=%d",
+		session.UserID, roomID, request.UserID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -332,21 +372,27 @@ func (a *App) closeRoom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := a.getClient()
-
-	if client == nil || client.State() != signalr.ClientConnected {
-		http.Error(w, "Referee Hub is not connected", http.StatusServiceUnavailable)
+	session, client, ok := a.hubSession(w, r)
+	if !ok {
 		return
 	}
 
 	if err := referee.CloseRoom(r.Context(), client, roomID); err != nil {
-		log.Printf("Closing room failed: room_id=%d error=%v", roomID, err)
+		log.Printf("Closing room failed: user_id=%d room_id=%d error=%v", session.UserID, roomID, err)
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 
-	log.Printf("Closing room requested successfully: room_id=%d", roomID)
+	log.Printf("Closing room requested: user_id=%d room_id=%d", session.UserID, roomID)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *App) eventStream(w http.ResponseWriter, r *http.Request) {
+	session, _, ok := a.hubSession(w, r)
+	if !ok {
+		return
+	}
+	session.Broadcaster.ServeSSE(w, r)
 }
 
 func main() {
@@ -360,55 +406,56 @@ func main() {
 	clientID := requiredEnv("OSU_REFEREE_CLIENT_ID")
 	clientSecret := requiredEnv("OSU_REFEREE_CLIENT_SECRET")
 	redirectURI := requiredEnv("OSU_REFEREE_REDIRECT_URI")
-
-	ownerID, err := referee.ParseOwnerID(
-		requiredEnv("OSU_REFEREE_OWNER_ID"),
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-
 	apiKey := requiredEnv("REFEREE_API_KEY")
 	identitySecret := requiredEnv("IDENTITY_SIGNING_SECRET")
-
-	tokens := referee.NewTokenManager(
-		clientID,
-		clientSecret,
-		ownerID,
-		redirectURI,
-	)
-
-	oauth := referee.NewOAuthHandler(
-		tokens,
-		clientID,
-		redirectURI,
-	)
-
-	broadcaster := referee.NewBroadcaster()
+	encryptionKey := requiredEnv("CHAT_OAUTH_ENCRYPTION_KEY")
 
 	redisClient, err := referee.NewRedisClientFromEnv()
 	if err != nil {
 		log.Fatalf("Could not initialize Redis client: %v", err)
 	}
-
 	if err := redisClient.Ping(ctx); err != nil {
 		log.Fatalf("Could not connect to Redis: %v", err)
 	}
 
-	encryptionKey := requiredEnv("CHAT_OAUTH_ENCRYPTION_KEY")
+	refereeTokens, err := referee.NewRefereeOAuthTokenStore(redisClient, encryptionKey)
+	if err != nil {
+		log.Fatalf("Could not initialize referee OAuth token store: %v", err)
+	}
 
-	chatOAuthApps, err := referee.NewChatOAuthAppStore(
-		redisClient,
-		encryptionKey,
+	refereeStates, err := referee.NewRefereeOAuthStateStore(redisClient)
+	if err != nil {
+		log.Fatalf("Could not initialize referee OAuth state store: %v", err)
+	}
+
+	sessions, err := referee.NewSessionManager(
+		ctx,
+		clientID,
+		clientSecret,
+		redirectURI,
+		refereeTokens,
 	)
+	if err != nil {
+		log.Fatalf("Could not initialize referee sessions: %v", err)
+	}
+
+	oauthHandler, err := referee.NewRefereeOAuthHandler(
+		sessions,
+		refereeStates,
+		clientID,
+		redirectURI,
+	)
+	if err != nil {
+		log.Fatalf("Could not initialize referee OAuth handler: %v", err)
+	}
+
+	// Existing dedicated Chat OAuth remains separate.
+	chatOAuthApps, err := referee.NewChatOAuthAppStore(redisClient, encryptionKey)
 	if err != nil {
 		log.Fatalf("Could not initialize chat OAuth app store: %v", err)
 	}
 
-	chatOAuthTokens, err := referee.NewChatOAuthTokenStore(
-		redisClient,
-		encryptionKey,
-	)
+	chatOAuthTokens, err := referee.NewChatOAuthTokenStore(redisClient, encryptionKey)
 	if err != nil {
 		log.Fatalf("Could not initialize chat OAuth token store: %v", err)
 	}
@@ -429,84 +476,56 @@ func main() {
 		log.Fatalf("Could not initialize chat OAuth handler: %v", err)
 	}
 
-	app := &App{
-		api:         referee.NewAPIClient(tokens),
-		broadcaster: broadcaster,
-	}
+	app := &App{sessions: sessions}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", app.health)
-	mux.HandleFunc("GET /readyz", app.readiness)
-	mux.HandleFunc("GET /oauth/authorize", oauth.Authorize)
-	mux.HandleFunc("GET /oauth/callback", oauth.Callback)
 
-	// Referee endpoints require API Key
+	// Referee endpoints require both the API key and the signed website identity.
 	auth := func(handler http.Handler) http.Handler {
 		return referee.APIKeyMiddleware(apiKey, handler)
 	}
-
 	identity := func(handler http.Handler) http.Handler {
 		return referee.IdentityMiddleware(identitySecret, handler)
 	}
-
-	chatAuth := func(handler http.Handler) http.Handler {
+	refereeAuth := func(handler http.Handler) http.Handler {
 		return auth(identity(handler))
 	}
+	chatAuth := refereeAuth
 
-	// Referee Endpoints
-	mux.Handle("POST /rooms", auth(http.HandlerFunc(app.createRoom)))
-	mux.Handle("POST /rooms/{roomID}/join", auth(http.HandlerFunc(app.joinRoom)))
-	mux.Handle(
-		"POST /rooms/{roomID}/invite",
-		auth(http.HandlerFunc(app.invitePlayer)),
-	)
-	mux.Handle(
-		"POST /chat/send",
-		chatAuth(http.HandlerFunc(chatOAuthHandler.SendMessage)),
-	)
+	mux.Handle("GET /readyz", refereeAuth(http.HandlerFunc(app.readiness)))
+	mux.Handle("GET /oauth/authorize", refereeAuth(http.HandlerFunc(oauthHandler.Authorize)))
+	mux.HandleFunc("GET /oauth/callback", oauthHandler.Callback)
 
-	mux.Handle("GET /rooms", auth(http.HandlerFunc(app.listRooms)))
-	mux.Handle("GET /rooms/{roomID}", auth(http.HandlerFunc(app.getRoom)))
-	mux.Handle("GET /rooms/{roomID}/events", auth(http.HandlerFunc(app.handleGetRoomEvents)))
-	mux.Handle("GET /rooms/{roomID}/leaderboard", auth(http.HandlerFunc(app.handleGetRoomLeaderboard)))
+	mux.Handle("POST /rooms", refereeAuth(http.HandlerFunc(app.createRoom)))
+	mux.Handle("POST /rooms/{roomID}/join", refereeAuth(http.HandlerFunc(app.joinRoom)))
+	mux.Handle("POST /rooms/{roomID}/invite", refereeAuth(http.HandlerFunc(app.invitePlayer)))
+	mux.Handle("DELETE /rooms/{roomID}", refereeAuth(http.HandlerFunc(app.closeRoom)))
+
+	mux.Handle("GET /rooms", refereeAuth(http.HandlerFunc(app.listRooms)))
+	mux.Handle("GET /rooms/{roomID}", refereeAuth(http.HandlerFunc(app.getRoom)))
+	mux.Handle("GET /rooms/{roomID}/events", refereeAuth(http.HandlerFunc(app.handleGetRoomEvents)))
+	mux.Handle("GET /rooms/{roomID}/leaderboard", refereeAuth(http.HandlerFunc(app.handleGetRoomLeaderboard)))
 	mux.Handle(
 		"GET /rooms/{roomID}/playlist/{playlistID}/scores",
-		auth(http.HandlerFunc(app.handleGetPlaylistItemScores)),
+		refereeAuth(http.HandlerFunc(app.handleGetPlaylistItemScores)),
 	)
-	mux.Handle(
-		"GET /event/stream",
-		auth(http.HandlerFunc(app.broadcaster.ServeSSE)),
-	)
+	mux.Handle("GET /event/stream", refereeAuth(http.HandlerFunc(app.eventStream)))
+
+	// Existing dedicated Chat OAuth routes.
 	mux.HandleFunc("GET /chat/oauth/callback", chatOAuthHandler.Callback)
-	mux.Handle("GET /chat/oauth/authorize",
-		chatAuth(http.HandlerFunc(chatOAuthHandler.Authorize)),
-	)
-	mux.Handle("GET /chat/oauth/status",
-		chatAuth(http.HandlerFunc(chatOAuthHandler.Status)),
-	)
-
-	mux.Handle("PUT /chat/oauth/app",
-		chatAuth(http.HandlerFunc(chatOAuthHandler.SaveApp)),
-	)
-
-	mux.Handle(
-		"DELETE /rooms/{roomID}",
-		auth(http.HandlerFunc(app.closeRoom)),
-	)
-	mux.Handle("DELETE /chat/oauth",
-		chatAuth(http.HandlerFunc(chatOAuthHandler.Delete)),
-	)
+	mux.Handle("GET /chat/oauth/authorize", chatAuth(http.HandlerFunc(chatOAuthHandler.Authorize)))
+	mux.Handle("GET /chat/oauth/status", chatAuth(http.HandlerFunc(chatOAuthHandler.Status)))
+	mux.Handle("PUT /chat/oauth/app", chatAuth(http.HandlerFunc(chatOAuthHandler.SaveApp)))
+	mux.Handle("DELETE /chat/oauth", chatAuth(http.HandlerFunc(chatOAuthHandler.Delete)))
+	mux.Handle("POST /chat/send", chatAuth(http.HandlerFunc(chatOAuthHandler.SendMessage)))
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3001"
 	}
 
-	allowedOrigins := strings.Split(
-		os.Getenv("CORS_ALLOWED_ORIGINS"),
-		",",
-	)
-
+	allowedOrigins := strings.Split(os.Getenv("CORS_ALLOWED_ORIGINS"), ",")
 	server := &http.Server{
 		Addr:              ":" + port,
 		Handler:           referee.CORSMiddleware(allowedOrigins, mux),
@@ -515,46 +534,19 @@ func main() {
 
 	go func() {
 		log.Printf("HTTP server listening on :%s", port)
-
-		if err := server.ListenAndServe(); err != nil &&
-			err != http.ErrServerClosed {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Printf("HTTP server error: %v", err)
 			stop()
 		}
 	}()
 
-	go tokens.RunRefreshLoop(ctx)
-
-	// Wait for OAuth authorization before creating the SignalR client.
-	go func() {
-		if err := tokens.WaitForToken(ctx); err != nil {
-			return
-		}
-
-		log.Println("osu! account authorized. Starting Referee Hub connection...")
-
-		client, err := referee.Connect(ctx, tokens, app.broadcaster)
-		if err != nil {
-			log.Printf("Could not create Referee Hub client: %v", err)
-			return
-		}
-
-		app.setClient(client)
-		log.Println("Referee Hub client started; waiting for connection...")
-	}()
-
-	log.Println("Open http://localhost:" + strconv.Itoa(mustPort(port)) + "/oauth/authorize to authorize osu!")
+	log.Println("Referee service started; OAuth authorization is available through the website.")
 
 	<-ctx.Done()
 
-	if client := app.getClient(); client != nil {
-		client.Stop()
-	}
+	sessions.Close()
 
-	shutdownCtx, cancel := context.WithTimeout(
-		context.Background(),
-		10*time.Second,
-	)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
@@ -562,12 +554,4 @@ func main() {
 	}
 
 	log.Println("Referee service stopped")
-}
-
-func mustPort(value string) int {
-	port, err := strconv.Atoi(value)
-	if err != nil {
-		return 3001
-	}
-	return port
 }
